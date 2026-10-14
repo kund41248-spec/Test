@@ -281,6 +281,16 @@
             cursor: pointer;
             box-shadow: 0 8px 40px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.05);
             transition: box-shadow 0.4s ease;
+            /* 小屏下 canvas 会被 CSS 缩放；告诉浏览器按比例缩放位图，
+               避免非等比拉伸导致的模糊与坐标偏差 */
+            max-width: 100%;
+            height: auto;
+        }
+
+        /* 本地图片尚未加载完成的缩略图：降低不透明度提示"待加载" */
+        .image-thumb.loading {
+            opacity: 0.45;
+            cursor: progress;
         }
 
         #gameCanvas:hover {
@@ -1133,9 +1143,14 @@
         }
 
         function refreshSingleThumbnail(idx) {
-            const thumbs = document.querySelectorAll('#imageSelector .image-thumb');
-            if (thumbs[idx] && loadedLocalImages[idx]) {
-                thumbs[idx].src = loadedLocalImages[idx].toDataURL();
+            // BUGFIX: 原实现用 thumbs[idx] 并通过 querySelectorAll('#imageSelector .image-thumb')
+            // 取元素。但"上传(+)"按钮也带 .image-thumb 类且排在最后，一旦将来在
+            // presetImages 之前插入任何元素，下标就会整体错位，把图片刷到错误的格子上。
+            // 这里改为通过 data-idx 精确匹配，彻底消除对顺序的依赖。
+            const thumb = document.querySelector(`#imageSelector .image-thumb[data-idx="${idx}"]`);
+            if (thumb && loadedLocalImages[idx]) {
+                thumb.src = loadedLocalImages[idx].toDataURL();
+                thumb.classList.remove('loading');
                 // If this image is currently active, update the board too
                 if (state.currentImageIndex === idx) {
                     state.currentImage = loadedLocalImages[idx];
@@ -1263,11 +1278,16 @@
         function setDifficulty(size) {
             state.gridSize = size;
             document.querySelectorAll('.diff-btn').forEach(el => el.classList.toggle('active', parseInt(el.dataset.size) === size));
-            if (state.gameMode === 'limited') {
-                state.moveLimit = size * size * 3;
-                document.getElementById('limitCount').textContent = state.moveLimit;
-            }
+            // 步数/时间的重置统一交给 startNewGame 处理，避免这里和 startNewGame
+            // 各写一遍导致状态不一致（原实现就是这样，切难度后限时/步数会错乱）。
             startNewGame();
+        }
+
+        // 限时模式的时间上限按格子数伸缩。
+        // BUGFIX: 原实现固定 60 秒，切到 6×6（36 块）时仍是 60 秒，根本不可能完成。
+        // 以 3×3=60 秒为基准，按格子数线性放大，并设一个下限。
+        function timeLimitFor(gridSize) {
+            return Math.max(60, Math.round(60 * (gridSize * gridSize) / 9));
         }
 
         function setGameMode(mode) {
@@ -1275,7 +1295,7 @@
             document.querySelectorAll('.mode-btn').forEach(el => el.classList.toggle('active', el.dataset.mode === mode));
             const ld = document.getElementById('limitDisplay');
             if (mode === 'timed') {
-                state.timeLimit = 60;
+                state.timeLimit = timeLimitFor(state.gridSize);
                 ld.style.display = 'block';
                 document.getElementById('limitCount').textContent = state.timeLimit;
             } else if (mode === 'limited') {
@@ -1285,6 +1305,8 @@
             } else {
                 ld.style.display = 'none';
             }
+            // 切换模式后立即开新局，否则当前残局的计时/步数状态与新模式不符
+            startNewGame();
         }
 
         function startNewGame() {
@@ -1298,11 +1320,17 @@
                 state.currentImageIndex = defaultIdx;
             }
             state.moves = 0; state.gameStarted = false; state.showingHint = false;
-            clearInterval(state.timerInterval); state.seconds = 0;
+            clearInterval(state.timerInterval); state.timerInterval = null; state.seconds = 0;
             updateTimer();
             document.getElementById('movesCount').textContent = state.moves;
-            if (state.gameMode === 'timed') document.getElementById('limitCount').textContent = state.timeLimit;
-            else if (state.gameMode === 'limited') { state.moveLimit = state.gridSize * state.gridSize * 3; document.getElementById('limitCount').textContent = state.moveLimit; }
+            // 限时/步数上限在这里统一重算，保证每次开新局都与当前难度、模式一致
+            if (state.gameMode === 'timed') {
+                state.timeLimit = timeLimitFor(state.gridSize);
+                document.getElementById('limitCount').textContent = state.timeLimit;
+            } else if (state.gameMode === 'limited') {
+                state.moveLimit = state.gridSize * state.gridSize * 3;
+                document.getElementById('limitCount').textContent = state.moveLimit;
+            }
             shufflePuzzle();
             renderBoard();
             updateBestScores();
@@ -1310,14 +1338,25 @@
 
         function startTimer() {
             clearInterval(state.timerInterval);
+            // BUGFIX: 原实现每秒把 state.seconds++ 当作已过时间。但浏览器会把
+            // 后台标签页的 setInterval 节流到 >=1s 甚至 1 分钟一次，累加计数会
+            // 明显走慢（切走再切回来，倒计时凭空变多）。
+            // 改为记录真实起始时间戳，每次 tick 用时间差计算，节流也不影响准确性。
+            const startedAt = Date.now() - state.seconds * 1000;
             state.timerInterval = setInterval(() => {
-                state.seconds++; updateTimer();
+                state.seconds = Math.floor((Date.now() - startedAt) / 1000);
+                updateTimer();
                 if (state.gameMode === 'timed') {
                     const r = state.timeLimit - state.seconds;
                     document.getElementById('limitCount').textContent = Math.max(0, r);
-                    if (r <= 0) { clearInterval(state.timerInterval); state.gameOver = true; showGameOver('时间到！'); }
+                    if (r <= 0) {
+                        clearInterval(state.timerInterval);
+                        state.timerInterval = null;
+                        state.gameOver = true;
+                        showGameOver('时间到！');
+                    }
                 }
-            }, 1000);
+            }, 200);
         }
 
         function updateTimer() {
@@ -1330,10 +1369,15 @@
         // ============================================================
         canvas.addEventListener('click', function (e) {
             if (state.gameOver) return;
-            const ps = CANVAS_SIZE / state.gridSize;
+            // BUGFIX: canvas 的绘制分辨率固定为 CANVAS_SIZE，但 CSS 尺寸可能不同
+            // （小屏下 @media 设了 width:100%）。必须按 CSS 尺寸与绘制分辨率的
+            // 实际比例换算，否则点击坐标整体偏移，会点到相邻的格子。
             const rect = canvas.getBoundingClientRect();
-            const col = Math.floor((e.clientX - rect.left) / ps);
-            const row = Math.floor((e.clientY - rect.top) / ps);
+            const scaleX = CANVAS_SIZE / rect.width;
+            const scaleY = CANVAS_SIZE / rect.height;
+            const ps = CANVAS_SIZE / state.gridSize;
+            const col = Math.floor(((e.clientX - rect.left) * scaleX) / ps);
+            const row = Math.floor(((e.clientY - rect.top) * scaleY) / ps);
             if (row < 0 || row >= state.gridSize || col < 0 || col >= state.gridSize) return;
 
             if (!state.gameStarted) { state.gameStarted = true; startTimer(); }
@@ -1361,10 +1405,14 @@
                 if (state.gameMode === 'limited') {
                     state.moveLimit--;
                     document.getElementById('limitCount').textContent = state.moveLimit;
+                    // BUGFIX: 原来是 <= 0，即"最后一步用光后"直接判负，
+                    // 但这一步可能刚好把拼图完成（下面 isComplete 就永远走不到）。
+                    // 改为先判胜利，再判步数耗尽。
+                    if (isComplete()) { clearInterval(state.timerInterval); state.timerInterval = null; checkAndSaveScore(); showSuccessMessage(); return; }
                     if (state.moveLimit <= 0) { showGameOver('步数用完了！'); return; }
                 }
 
-                if (isComplete()) { clearInterval(state.timerInterval); checkAndSaveScore(); showSuccessMessage(); return; }
+                if (isComplete()) { clearInterval(state.timerInterval); state.timerInterval = null; checkAndSaveScore(); showSuccessMessage(); return; }
             } else {
                 // Not adjacent — select the new tile instead
                 state.selectedRow = row;
@@ -1414,7 +1462,11 @@
             ['overlay', 'successMessage', 'gameOverMessage'].forEach(id => {
                 const el = document.getElementById(id);
                 el.classList.remove('show');
-                el.style.display = '';
+                // BUGFIX: 原实现把 style.display 清成 ''，若该元素在 CSS 里
+                // 以 display:none 为默认（配合 .show 显示），清除内联样式是对的；
+                // 但若内联曾被设为 display:block，这里会残留，导致"关不掉的弹窗"。
+                // 统一改为移除内联 display，交还给 CSS 控制。
+                el.style.removeProperty('display');
             });
         }
 
@@ -1453,12 +1505,16 @@
             presetImages.forEach((img, idx) => {
                 const el = document.createElement('img');
                 // For local images, show a loading placeholder until preloaded
-                if (img.isLocal && !loadedLocalImages[idx]) {
+                const pending = img.isLocal && !loadedLocalImages[idx];
+                el.dataset.idx = idx;   // 供 refreshSingleThumbnail 精确定位
+                if (pending) {
                     el.src = createLoadingThumbnail().toDataURL();
+                    el.className = 'image-thumb loading';
                 } else {
                     el.src = img.generator().toDataURL();
+                    el.className = 'image-thumb';
                 }
-                el.className = `image-thumb ${idx === state.currentImageIndex ? 'active' : ''}`;
+                el.className += ` ${idx === state.currentImageIndex ? 'active' : ''}`;
                 el.title = `${img.name} [${img.category}]`;
                 el.onclick = () => selectPresetImage(idx);
                 sel.appendChild(el);
@@ -1486,10 +1542,18 @@
 
         function selectPresetImage(index) {
             const canvas = presetImages[index].generator();
-            if (!canvas) return; // Image not loaded yet
+            if (!canvas) {
+                // BUGFIX: 本地图片尚未加载完成时，generator() 返回 undefined，
+                // 原实现直接 return，用户点了没有任何反应也不知道原因。
+                alert('该图片还在加载中，请稍候再试。');
+                return;
+            }
             state.currentImageIndex = index;
             state.currentImage = canvas;
-            document.querySelectorAll('.image-thumb').forEach((el, i) => el.classList.toggle('active', i === index));
+            // 用 data-idx 判定，避免 + 按钮等元素影响下标
+            document.querySelectorAll('#imageSelector .image-thumb').forEach(el => {
+                el.classList.toggle('active', el.dataset.idx === String(index));
+            });
             startNewGame();
         }
 
